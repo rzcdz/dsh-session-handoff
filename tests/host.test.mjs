@@ -81,6 +81,12 @@ function makeCtx() {
 async function hit(handler, body, method = 'POST') {
   const req = {
     method,
+    // The routes refuse callers that are not the DSH page, so these tests speak
+    // as the page does: a Host header, and JSON on writes.
+    headers: {
+      host: '127.0.0.1:58511',
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    },
     on(event, listener) {
       if (event === 'data' && body !== undefined) listener(Buffer.from(JSON.stringify(body)))
       if (event === 'end') listener()

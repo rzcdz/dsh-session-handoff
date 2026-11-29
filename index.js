@@ -551,6 +551,52 @@ export function apply(ctx, config = {}) {
     sendJson(res, 400, { ok: false, error: `未知操作：${String(action)}` })
   }
 
+  /**
+   * Whether a request comes from the DSH page itself.
+   *
+   * These routes carry no credential of their own, and a page on any origin can
+   * issue a request to localhost — CORS stops it reading the reply, not sending
+   * the request. So every route checks that the caller is the page this Host
+   * serves, which costs a legitimate caller nothing.
+   *
+   * Two checks, each closing a different hole:
+   *
+   * - `Origin`/`Referer`, when present, must match this Host's own host. A
+   *   cross-site page sends its own origin here and is refused.
+   * - A state-changing request must be `application/json`. A browser will not
+   *   send that cross-origin without a preflight, and this route answers no
+   *   preflight, so the simple-request bypass is closed even when a client
+   *   omits `Origin` entirely.
+   * @param req - the incoming request.
+   * @param mutating - whether the route changes state.
+   * @returns null when the request is acceptable, otherwise the refusal reason.
+   */
+  const rejectForeignRequest = (req, mutating) => {
+    // A request object without headers is not one a browser sent.
+    const headers = req.headers ?? {}
+    const ownHost = headers.host
+    for (const header of ['origin', 'referer']) {
+      const value = headers[header]
+      if (value === undefined || value === '') continue
+      let parsed
+      try {
+        parsed = new URL(value)
+      } catch {
+        return `请求来源不合法（${header}）`
+      }
+      if (ownHost !== undefined && parsed.host !== ownHost) {
+        return '请求不是来自 DSH 页面'
+      }
+    }
+    if (mutating) {
+      const contentType = String(headers['content-type'] ?? '')
+      if (!contentType.toLowerCase().includes('application/json')) {
+        return '写操作需要 application/json'
+      }
+    }
+    return null
+  }
+
   ctx.effect(() => {
     const disposers = []
 
@@ -560,6 +606,11 @@ export function apply(ctx, config = {}) {
       handler: (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           sendJson(res, 405, { ok: false, error: 'use GET' })
+          return
+        }
+        const refused = rejectForeignRequest(req, false)
+        if (refused !== null) {
+          sendJson(res, 403, { ok: false, error: refused })
           return
         }
         try {
@@ -578,6 +629,11 @@ export function apply(ctx, config = {}) {
           sendJson(res, 405, { ok: false, error: 'use POST' })
           return
         }
+        const refused = rejectForeignRequest(req, true)
+        if (refused !== null) {
+          sendJson(res, 403, { ok: false, error: refused })
+          return
+        }
         handleCron(req, res).catch((error) => {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
         })
@@ -590,6 +646,11 @@ export function apply(ctx, config = {}) {
       handler: (req, res) => {
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'use POST' })
+          return
+        }
+        const refused = rejectForeignRequest(req, true)
+        if (refused !== null) {
+          sendJson(res, 403, { ok: false, error: refused })
           return
         }
         handleEntry(req, res).catch((error) => {
