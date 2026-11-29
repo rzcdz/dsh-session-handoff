@@ -141,19 +141,59 @@ export function apply(ctx, config = {}) {
   const spec = () => parseCron(state.cron)
 
   /**
+   * The next weekday (Mon–Fri) strictly after the given instant.
+   *
+   * Used when no schedule is available: a handoff prepares the *next* working
+   * day, so a Friday handoff names the following Monday rather than Saturday.
+   * @param from - the instant to look forward from.
+   * @returns a date at local midnight of the next weekday.
+   */
+  const nextWeekday = (from) => {
+    const cursor = new Date(from.getTime())
+    // Normalise to local midnight before stepping, so a late-evening run and an
+    // early-morning run name the same day.
+    cursor.setHours(0, 0, 0, 0)
+    do {
+      cursor.setDate(cursor.getDate() + 1)
+    } while (cursor.getDay() === 0 || cursor.getDay() === 6)
+    return cursor
+  }
+
+  /**
+   * The instant a new session should be named after.
+   *
+   * Preferred source is the shared schedule's next run: the session is created
+   * to be worked on when the schedule next fires, so that date is the accurate
+   * one. The schedule counts as "available" only when it is enabled, parses, and
+   * has a future run — a disabled or unusable schedule has no next run to name
+   * after, so the fallback applies instead.
+   * @param from - the trigger instant.
+   * @returns the date to read month and day from.
+   */
+  const namingDate = (from) => {
+    if (state.cronEnabled) {
+      const current = spec()
+      if (current !== null) {
+        const upcoming = nextRuns(current, from, 1)
+        if (upcoming.length > 0) return upcoming[0]
+      }
+    }
+    return nextWeekday(from)
+  }
+
+  /**
    * Build the next session title from a prefix.
    *
-   * A handoff prepares the *next* trading day, so the date appended is
-   * tomorrow's, not today's.
+   * The date comes from {@link namingDate}: the next scheduled run when there is
+   * one, otherwise the next weekday.
    * @param prefix - the user's text.
    * @param from - the trigger instant.
    * @returns the title to give the new session.
    */
   const titleFor = (prefix, from) => {
-    const tomorrow = new Date(from.getTime())
-    tomorrow.setDate(tomorrow.getDate() + 1)
-    const month = String(tomorrow.getMonth() + 1).padStart(2, '0')
-    const day = String(tomorrow.getDate()).padStart(2, '0')
+    const target = namingDate(from)
+    const month = String(target.getMonth() + 1).padStart(2, '0')
+    const day = String(target.getDate()).padStart(2, '0')
     return `${prefix}${month}${day}`
   }
 
@@ -322,11 +362,17 @@ export function apply(ctx, config = {}) {
   /** The page snapshot. */
   const snapshot = () => {
     const current = spec()
+    // When the schedule is switched off it has no next run to name a session
+    // after, so the page must not preview one: an empty list here is what makes
+    // the form's "next weekday" fallback agree with the host.
+    const upcoming = current === null || !state.cronEnabled
+      ? []
+      : nextRuns(current, new Date(), 3)
     return {
       cron: state.cron,
       cronEnabled: state.cronEnabled,
       cronValid: current !== null,
-      nextRuns: current === null ? [] : nextRuns(current, new Date(), 3).map((date) => date.toISOString()),
+      nextRuns: upcoming.map((date) => date.toISOString()),
       entries: state.entries.map((entry) => ({
         id: entry.id,
         title: entry.title,
@@ -571,7 +617,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register({
     name: 'handoff',
     deferLoading: true,
-    description: 'Manage the daily session handoff list: list entries and the shared cron schedule, create or update an entry (command text, title prefix, target workspace), enable or disable it, delete it, or run one now. A handoff creates a new session in the chosen workspace, names it "<prefix><tomorrow MMDD>", and sends the command as its first message.',
+    description: 'Manage the daily session handoff list: list entries and the shared cron schedule, create or update an entry (command text, title prefix, target workspace), enable or disable it, delete it, or run one now. A handoff creates a new session in the chosen workspace, names it "<prefix><MMDD of the next scheduled run, else the next weekday>", and sends the command as its first message.',
     parameters: {
       action: {
         type: 'string',
@@ -581,7 +627,7 @@ export function apply(ctx, config = {}) {
       },
       id: { type: 'string', description: 'Entry id. Required for update, delete, toggle, and run.' },
       command: { type: 'string', description: 'First message the new session receives, such as "@docs/HANDOFF.md run the handoff section".' },
-      prefix: { type: 'string', description: 'Title prefix; the tomorrow date is appended automatically.' },
+      prefix: { type: 'string', description: 'Title prefix; the date of the next scheduled run is appended automatically (the next weekday when no schedule is set).' },
       workspaceId: { type: 'string', description: 'Target workspace id from the workspaces list. Omit to use the most recently active session workspace.' },
       enabled: { type: 'boolean', description: 'For toggle: whether the entry takes part in scheduled runs.' },
     },

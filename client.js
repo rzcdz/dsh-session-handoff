@@ -73,15 +73,39 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Compute the title an entry would get if it ran right now.
-     * @param prefix - the entry's prefix.
-     * @returns prefix plus tomorrow's month and day.
+     * The next weekday (Mon–Fri) after today, used when no schedule is set.
+     *
+     * Mirrors the host's fallback so the preview and the created title agree.
+     * @returns a date at local midnight of the next weekday.
      */
-    function previewTitle(prefix) {
-      const tomorrow = new Date()
-      tomorrow.setDate(tomorrow.getDate() + 1)
-      const month = String(tomorrow.getMonth() + 1).padStart(2, '0')
-      const day = String(tomorrow.getDate()).padStart(2, '0')
+    function nextWeekday() {
+      const cursor = new Date()
+      cursor.setHours(0, 0, 0, 0)
+      do {
+        cursor.setDate(cursor.getDate() + 1)
+      } while (cursor.getDay() === 0 || cursor.getDay() === 6)
+      return cursor
+    }
+
+    /**
+     * Compute the title an entry would get if it ran right now.
+     *
+     * The date is the next scheduled run when the snapshot has one, otherwise
+     * the next weekday — the same rule the host applies when it names the
+     * session, so what the form shows is what will actually be created.
+     * @param prefix - the entry's prefix.
+     * @param nextRuns - upcoming run instants from the snapshot, ISO strings.
+     * @returns prefix plus the month and day of the naming date.
+     */
+    function previewTitle(prefix, nextRuns) {
+      let target = null
+      if (Array.isArray(nextRuns) && nextRuns.length > 0) {
+        const first = new Date(nextRuns[0])
+        if (!Number.isNaN(first.getTime())) target = first
+      }
+      if (target === null) target = nextWeekday()
+      const month = String(target.getMonth() + 1).padStart(2, '0')
+      const day = String(target.getDate()).padStart(2, '0')
       return `${prefix}${month}${day}`
     }
 
@@ -262,7 +286,7 @@ window.__ModuleLoader__.load({
     }
 
     /** One editable handoff, in the create/edit form. */
-    function EntryForm({ initial, workspaces, onCancel, onSave, busy }) {
+    function EntryForm({ initial, workspaces, onCancel, onSave, busy, nextRuns }) {
       const [command, setCommand] = React.useState(initial.command)
       const [prefix, setPrefix] = React.useState(initial.prefix)
       const [workspaceId, setWorkspaceId] = React.useState(initial.workspaceId)
@@ -303,9 +327,9 @@ window.__ModuleLoader__.load({
             onChange: (event) => setPrefix(event.target.value),
           }),
           h('div', { className: 'hf-hint' },
-            '新会话名 = 前缀 + 明天的月日，例如 ',
-            h('code', { className: 'hf-mono' }, previewTitle(prefix || '任务')),
-            '。',
+            '新会话名 = 前缀 + 定时任务下次执行的月日，例如 ',
+            h('code', { className: 'hf-mono' }, previewTitle(prefix || '任务', nextRuns)),
+            '。未配置定时任务时取下一个工作日。',
           ),
         ),
 
@@ -486,6 +510,7 @@ window.__ModuleLoader__.load({
             key: editing.id || 'new',
             initial: editing,
             workspaces: state === null ? [] : state.workspaces,
+            nextRuns: state === null ? [] : state.nextRuns,
             busy,
             onCancel: () => setEditing(null),
             onSave: async (values) => {
