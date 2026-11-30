@@ -1,14 +1,19 @@
 /**
- * Access-check tests for @rzcdz/dsh-session-handoff.
+ * Access-control tests for @rzcdz/dsh-session-handoff.
  *
- * These routes carry no credential, so they must at least refuse callers that
- * are not the DSH page. The two gates are exercised separately:
- *  - a foreign Origin/Referer is refused;
- *  - a mutating request without `application/json` is refused, which closes the
- *    case where a browser omits Origin entirely.
+ * Trust is delegated to the Host: every route calls `connection.requestRejection()`
+ * before it touches state, and this suite is written around that delegation
+ * rather than around any particular fence implementation. What it pins down:
  *
- * Legitimate requests must keep working, so each gate is paired with a pass
- * case. A throwaway store directory is used.
+ *  - every route consults the fence, so a Host that rejects a request never
+ *    reaches the handler;
+ *  - a 401/403 from the fence is passed through as that status;
+ *  - writes additionally require an `application/json` body, which a browser
+ *    cannot send cross-origin without a preflight this route does not answer;
+ *  - an admitted request still works, so the delegation cannot silently block
+ *    the real page.
+ *
+ * A throwaway store directory is used, so the user's own entries are untouched.
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -27,9 +32,20 @@ function check(label, actual, expected) {
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-access-'))
 const routes = new Map()
+
+// The fence stub: rejects when the caller presents this marker, so a test can
+// tell "the route asked the fence" from "the route decided on its own".
+const calls = []
+let fenceStatus = undefined
 const ctx = {
   logger: { info() {}, warn() {} },
   webServer: { register: (r) => { routes.set(r.path, r.handler); return () => {} } },
+  connection: {
+    requestRejection(req) {
+      calls.push(req.headers ?? {})
+      return req.headers?.['x-test-untrusted'] === '1' ? fenceStatus : undefined
+    },
+  },
   tools: { register: () => () => {} },
   workspaceRegistry: { list: () => [{ id: 'ws', title: 'w', path: 'D:\\w' }], pinSession: async () => {} },
   sessionController: {
@@ -42,7 +58,6 @@ const ctx = {
 }
 apply(ctx, { storeDir: dir })
 
-/** Call a registered route with full control over headers and method. */
 async function call(routePath, { method = 'GET', headers = {}, body } = {}) {
   const handler = routes.get(routePath)
   if (handler === undefined) throw new Error(`route not registered: ${routePath}`)
@@ -66,76 +81,81 @@ async function call(routePath, { method = 'GET', headers = {}, body } = {}) {
   return { status, body: chunks.length === 0 ? null : JSON.parse(chunks[0]) }
 }
 
-const HOST = '127.0.0.1:58511'
 const STATE = '/dsh-handoff/api/state'
 const ENTRY = '/dsh-handoff/api/entry'
 const CRON = '/dsh-handoff/api/cron'
+const OWN = { host: '127.0.0.1:58511' }
 
-// --- reads ---
-let r = await call(STATE, { headers: { host: HOST } })
-check('same-host read allowed', r.status, 200)
-check('same-host read returns data', r.body.ok, true)
+// --- delegation: every route asks the fence ---
+calls.length = 0
+await call(STATE, { headers: OWN })
+await call(ENTRY, { method: 'POST', headers: { ...OWN, 'content-type': 'application/json' }, body: { action: 'create', command: 'x', prefix: 'p', workspaceId: 'ws' } })
+await call(CRON, { method: 'POST', headers: { ...OWN, 'content-type': 'application/json' }, body: { enabled: true } })
+check('state route consults the fence', calls.length >= 3, true)
+check('fence saw the request headers', calls[0]?.host, OWN.host)
 
-r = await call(STATE, { headers: { host: HOST, origin: 'https://evil.example' } })
-check('foreign origin read refused', r.status, 403)
-check('foreign origin read explains why', r.body.error, '请求不是来自 DSH 页面')
+// --- an outright rejection is passed through ---
+fenceStatus = 403
+let r = await call(STATE, { headers: { ...OWN, 'x-test-untrusted': '1' } })
+check('fence 403 is honoured on read', r.status, 403)
+check('fence 403 body is json', r.body.ok, false)
 
-r = await call(STATE, { headers: { host: HOST, referer: 'https://evil.example/page' } })
-check('foreign referer read refused', r.status, 403)
-
-r = await call(STATE, { headers: { host: HOST, origin: `http://${HOST}` } })
-check('same-origin read allowed', r.status, 200)
-
-r = await call(STATE, { headers: { host: HOST, origin: 'not a url' } })
-check('malformed origin refused', r.status, 403)
-
-// --- writes ---
-const goodBody = { action: 'create', command: 'x', prefix: 'p', workspaceId: 'ws' }
-
-r = await call(ENTRY, {
+r = await call(CRON, {
   method: 'POST',
-  headers: { host: HOST, 'content-type': 'application/json' },
-  body: goodBody,
+  headers: { ...OWN, 'content-type': 'application/json', 'x-test-untrusted': '1' },
+  body: { enabled: false },
 })
-check('same-origin JSON write allowed', r.status, 200)
+check('fence 403 is honoured on write', r.status, 403)
 
+fenceStatus = 401
+r = await call(STATE, { headers: { ...OWN, 'x-test-untrusted': '1' } })
+check('fence 401 is passed through as 401', r.status, 401)
+check('401 says a login is needed', r.body.error, '需要登录 DSH')
+
+// --- an unauthenticated route must not have run ---
+fenceStatus = 403
+const before = (await call(STATE, { headers: OWN })).body.entries.length
+await call(ENTRY, {
+  method: 'POST',
+  headers: { ...OWN, 'content-type': 'application/json', 'x-test-untrusted': '1' },
+  body: { action: 'create', command: 'should not exist', prefix: 'evil', workspaceId: 'ws' },
+})
+const after = (await call(STATE, { headers: OWN })).body.entries.length
+check('rejected write changed nothing', after, before)
+fenceStatus = undefined
+
+// --- wire contract on writes ---
 r = await call(ENTRY, {
   method: 'POST',
-  headers: { host: HOST, 'content-type': 'application/json', origin: 'https://evil.example' },
+  headers: { ...OWN, 'content-type': 'text/plain' },
   body: { action: 'create', command: 'y', prefix: 'q', workspaceId: 'ws' },
-})
-check('foreign origin write refused', r.status, 403)
-
-// The simple-request bypass: no Origin at all, and a content type a browser
-// can send cross-origin without a preflight.
-r = await call(ENTRY, {
-  method: 'POST',
-  headers: { host: HOST, 'content-type': 'text/plain' },
-  body: { action: 'create', command: 'z', prefix: 'r', workspaceId: 'ws' },
 })
 check('non-JSON write refused', r.status, 403)
 check('non-JSON refusal explains why', r.body.error, '写操作需要 application/json')
 
 r = await call(CRON, {
   method: 'POST',
-  headers: { host: HOST, 'content-type': 'application/x-www-form-urlencoded' },
+  headers: { ...OWN, 'content-type': 'application/x-www-form-urlencoded' },
   body: { enabled: false },
 })
-check('form-encoded cron write refused', r.status, 403)
+check('form-encoded write refused', r.status, 403)
 
-// A foreign origin with the right content type must still be refused, so the
-// two gates are not substitutes for one another.
-r = await call(CRON, {
+// --- admitted requests still work ---
+r = await call(STATE, { headers: OWN })
+check('admitted read works', r.status, 200)
+check('admitted read returns data', r.body.ok, true)
+
+r = await call(ENTRY, {
   method: 'POST',
-  headers: { host: HOST, 'content-type': 'application/json', origin: 'http://localhost:3000' },
-  body: { enabled: false },
+  headers: { ...OWN, 'content-type': 'application/json' },
+  body: { action: 'create', command: 'legit', prefix: 'ok', workspaceId: 'ws' },
 })
-check('other local port refused', r.status, 403)
+check('admitted JSON write works', r.status, 200)
 
-// --- the write that a previous test tried to make must not have happened ---
-r = await call(STATE, { headers: { host: HOST } })
-check('only the legitimate entry exists', r.body.entries.length, 1)
-check('refused writes changed nothing', r.body.entries[0].prefix, 'p')
+// --- a route with no headers at all is still judged by the fence ---
+calls.length = 0
+await call(STATE, { headers: {} })
+check('missing headers still consult the fence', calls.length, 1)
 
 fs.rmSync(dir, { recursive: true, force: true })
 

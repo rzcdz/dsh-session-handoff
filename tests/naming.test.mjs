@@ -41,6 +41,9 @@ function makeCtx() {
         return () => routes.delete(route.path)
       },
     },
+    // The routes ask the Host's trust fence first; this suite is about naming,
+    // so the fence admits everything here.
+    connection: { requestRejection: () => undefined },
     tools: { register: () => () => {} },
     workspaceRegistry: {
       list: () => [{ id: 'ws-a', title: 'a', path: 'D:\\project-a' }],

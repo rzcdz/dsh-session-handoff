@@ -17,15 +17,21 @@ window.__ModuleLoader__.load({
 
     /**
      * Call one Host route.
+     *
+     * `credentials: 'same-origin'` is the fetch default, but it is stated here
+     * because the routes authenticate the browser through the Host's signed
+     * session cookie: without it the Host answers 401. Writes also declare
+     * `application/json`, which the routes require.
      * @param name - route name under the API prefix.
      * @param body - JSON payload for POST requests.
      * @returns the parsed response.
      */
     async function call(name, body) {
       const res = await fetch(`${API}/${name}`, body === undefined
-        ? { method: 'GET' }
+        ? { method: 'GET', credentials: 'same-origin' }
         : {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body),
         })

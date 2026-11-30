@@ -18,7 +18,12 @@ import { randomUUID } from 'node:crypto'
 import { parseCron, nextRuns, matches } from './lib/cron.js'
 
 export const name = 'session-handoff'
-export const inject = ['webServer', 'sessionController', 'workspaceRegistry', 'tools']
+// `connection` is the Host's trust fence: every route asks it to reject a
+// request before touching state or data. Requiring it here is what lets the
+// plugin stay silently inactive on a Host too old to have that fence, instead
+// of serving routes that nothing guards. `engines.dsh` in package.json names the
+// same floor for installation.
+export const inject = ['webServer', 'connection', 'sessionController', 'workspaceRegistry', 'tools']
 
 /** How often the clock is compared with the expression. */
 const TICK_MS = 20_000
@@ -552,49 +557,40 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Whether a request comes from the DSH page itself.
+   * Refuse a request that the Host's trust fence rejects, and enforce the wire
+   * contract on writes.
    *
-   * These routes carry no credential of their own, and a page on any origin can
-   * issue a request to localhost — CORS stops it reading the reply, not sending
-   * the request. So every route checks that the caller is the page this Host
-   * serves, which costs a legitimate caller nothing.
+   * Trust is the Host's job, not this plugin's: `connection.requestRejection()`
+   * applies Connection's Host/Origin fence and browser authentication, which
+   * together defeat DNS rebinding, cross-site calls, and unauthenticated
+   * callers. Re-implementing that here would only reproduce a subset of it —
+   * the earlier hand-rolled Origin check did exactly that, and left the routes
+   * uncovered on hosts whose authentication it did not know about.
    *
-   * Two checks, each closing a different hole:
-   *
-   * - `Origin`/`Referer`, when present, must match this Host's own host. A
-   *   cross-site page sends its own origin here and is refused.
-   * - A state-changing request must be `application/json`. A browser will not
-   *   send that cross-origin without a preflight, and this route answers no
-   *   preflight, so the simple-request bypass is closed even when a client
-   *   omits `Origin` entirely.
+   * The one addition is a wire-level requirement on writes: an
+   * `application/json` body. A browser cannot send that cross-origin without a
+   * preflight this route does not answer, so a malformed or simple-request body
+   * never reaches the handler.
    * @param req - the incoming request.
+   * @param res - the response, written when the request is refused.
    * @param mutating - whether the route changes state.
-   * @returns null when the request is acceptable, otherwise the refusal reason.
+   * @returns whether the request was refused.
    */
-  const rejectForeignRequest = (req, mutating) => {
-    // A request object without headers is not one a browser sent.
-    const headers = req.headers ?? {}
-    const ownHost = headers.host
-    for (const header of ['origin', 'referer']) {
-      const value = headers[header]
-      if (value === undefined || value === '') continue
-      let parsed
-      try {
-        parsed = new URL(value)
-      } catch {
-        return `请求来源不合法（${header}）`
-      }
-      if (ownHost !== undefined && parsed.host !== ownHost) {
-        return '请求不是来自 DSH 页面'
-      }
+  const refused = (req, res, mutating) => {
+    const rejection = ctx.connection.requestRejection(req)
+    if (rejection !== undefined) {
+      sendJson(res, rejection, { ok: false, error: rejection === 401 ? '需要登录 DSH' : '请求被拒绝' })
+      return true
     }
     if (mutating) {
+      const headers = req.headers ?? {}
       const contentType = String(headers['content-type'] ?? '')
       if (!contentType.toLowerCase().includes('application/json')) {
-        return '写操作需要 application/json'
+        sendJson(res, 403, { ok: false, error: '写操作需要 application/json' })
+        return true
       }
     }
-    return null
+    return false
   }
 
   ctx.effect(() => {
@@ -608,11 +604,7 @@ export function apply(ctx, config = {}) {
           sendJson(res, 405, { ok: false, error: 'use GET' })
           return
         }
-        const refused = rejectForeignRequest(req, false)
-        if (refused !== null) {
-          sendJson(res, 403, { ok: false, error: refused })
-          return
-        }
+        if (refused(req, res, false)) return
         try {
           sendJson(res, 200, { ok: true, ...snapshot() })
         } catch (error) {
@@ -629,11 +621,7 @@ export function apply(ctx, config = {}) {
           sendJson(res, 405, { ok: false, error: 'use POST' })
           return
         }
-        const refused = rejectForeignRequest(req, true)
-        if (refused !== null) {
-          sendJson(res, 403, { ok: false, error: refused })
-          return
-        }
+        if (refused(req, res, true)) return
         handleCron(req, res).catch((error) => {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
         })
@@ -648,11 +636,7 @@ export function apply(ctx, config = {}) {
           sendJson(res, 405, { ok: false, error: 'use POST' })
           return
         }
-        const refused = rejectForeignRequest(req, true)
-        if (refused !== null) {
-          sendJson(res, 403, { ok: false, error: refused })
-          return
-        }
+        if (refused(req, res, true)) return
         handleEntry(req, res).catch((error) => {
           sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
         })
