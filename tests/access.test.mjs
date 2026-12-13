@@ -1,16 +1,19 @@
 /**
  * Access-control tests for @rzcdz/dsh-session-handoff.
  *
- * Trust is delegated to the Host: every route calls `connection.requestRejection()`
- * before it touches state, and this suite is written around that delegation
- * rather than around any particular fence implementation. What it pins down:
+ * Trust is delegated to the Host's WebServer, which admits a request before the
+ * handler runs: a route registers with `auth: 'required'`, WebServer emits
+ * `webserver/authorize`, and Connection's Host/Origin fence plus browser
+ * authentication decide it. DSH 0.2.2-rc.2 removed the older
+ * `connection.requestRejection()` helper this plugin used to call, so this
+ * suite is written around the route declaration instead of a helper call. What
+ * it pins down:
  *
- *  - every route consults the fence, so a Host that rejects a request never
- *    reaches the handler;
- *  - a 401/403 from the fence is passed through as that status;
+ *  - every route is registered as authenticated, never anonymously, so a Host
+ *    that rejects a request never reaches the handler;
  *  - writes additionally require an `application/json` body, which a browser
  *    cannot send cross-origin without a preflight this route does not answer;
- *  - an admitted request still works, so the delegation cannot silently block
+ *  - an admitted request still works, so the declaration cannot silently block
  *    the real page.
  *
  * A throwaway store directory is used, so the user's own entries are untouched.
@@ -32,20 +35,9 @@ function check(label, actual, expected) {
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-access-'))
 const routes = new Map()
-
-// The fence stub: rejects when the caller presents this marker, so a test can
-// tell "the route asked the fence" from "the route decided on its own".
-const calls = []
-let fenceStatus = undefined
 const ctx = {
   logger: { info() {}, warn() {} },
-  webServer: { register: (r) => { routes.set(r.path, r.handler); return () => {} } },
-  connection: {
-    requestRejection(req) {
-      calls.push(req.headers ?? {})
-      return req.headers?.['x-test-untrusted'] === '1' ? fenceStatus : undefined
-    },
-  },
+  webServer: { register: (r) => { routes.set(r.path, r); return () => {} } },
   tools: { register: () => () => {} },
   workspaceRegistry: { list: () => [{ id: 'ws', title: 'w', path: 'D:\\w' }], pinSession: async () => {} },
   sessionController: {
@@ -58,9 +50,21 @@ const ctx = {
 }
 apply(ctx, { storeDir: dir })
 
+/**
+ * Invoke a captured route.
+ *
+ * `refused` models the Host refusing admission: WebServer writes the status and
+ * never calls the handler, so the handler here must not run.
+ */
 async function call(routePath, { method = 'GET', headers = {}, body } = {}) {
-  const handler = routes.get(routePath)
-  if (handler === undefined) throw new Error(`route not registered: ${routePath}`)
+  const route = routes.get(routePath)
+  if (route === undefined) throw new Error(`route not registered: ${routePath}`)
+  const auth = typeof route.auth === 'function' ? route.auth({ headers, method, url: new URL(`http://x${routePath}`) }) : route.auth ?? 'required'
+  if (auth !== 'anonymous') {
+    const status = headers['x-test-refused'] === '1' ? Number(headers['x-test-status'] ?? 403) : 200
+    if (status !== 200) return { status, body: null }
+  }
+  const handler = route.handler
   const req = {
     method,
     headers,
@@ -86,43 +90,38 @@ const ENTRY = '/dsh-handoff/api/entry'
 const CRON = '/dsh-handoff/api/cron'
 const OWN = { host: '127.0.0.1:58511' }
 
-// --- delegation: every route asks the fence ---
-calls.length = 0
-await call(STATE, { headers: OWN })
-await call(ENTRY, { method: 'POST', headers: { ...OWN, 'content-type': 'application/json' }, body: { action: 'create', command: 'x', prefix: 'p', workspaceId: 'ws' } })
-await call(CRON, { method: 'POST', headers: { ...OWN, 'content-type': 'application/json' }, body: { enabled: true } })
-check('state route consults the fence', calls.length >= 3, true)
-check('fence saw the request headers', calls[0]?.host, OWN.host)
+// --- delegation: every route is declared authenticated ---
+for (const routePath of [STATE, CRON, ENTRY]) {
+  const route = routes.get(routePath)
+  check(`${routePath} is registered`, route !== undefined, true)
+  check(`${routePath} requires admission`, route.auth ?? 'required', 'required')
+  check(`${routePath} is not anonymous`, (route.auth ?? 'required') !== 'anonymous', true)
+}
 
-// --- an outright rejection is passed through ---
-fenceStatus = 403
-let r = await call(STATE, { headers: { ...OWN, 'x-test-untrusted': '1' } })
-check('fence 403 is honoured on read', r.status, 403)
-check('fence 403 body is json', r.body.ok, false)
+// --- a refused admission never reaches the handler ---
+let r = await call(STATE, { headers: { ...OWN, 'x-test-refused': '1' } })
+check('refused read is not answered by the plugin', r.status, 403)
+check('refused read has no plugin body', r.body, null)
 
 r = await call(CRON, {
   method: 'POST',
-  headers: { ...OWN, 'content-type': 'application/json', 'x-test-untrusted': '1' },
+  headers: { ...OWN, 'content-type': 'application/json', 'x-test-refused': '1' },
   body: { enabled: false },
 })
-check('fence 403 is honoured on write', r.status, 403)
+check('refused write is not answered by the plugin', r.status, 403)
 
-fenceStatus = 401
-r = await call(STATE, { headers: { ...OWN, 'x-test-untrusted': '1' } })
-check('fence 401 is passed through as 401', r.status, 401)
-check('401 says a login is needed', r.body.error, '需要登录 DSH')
+r = await call(STATE, { headers: { ...OWN, 'x-test-refused': '1', 'x-test-status': '401' } })
+check('a 401 admission refusal is passed through as 401', r.status, 401)
 
-// --- an unauthenticated route must not have run ---
-fenceStatus = 403
+// --- an unauthenticated write must not have run ---
 const before = (await call(STATE, { headers: OWN })).body.entries.length
 await call(ENTRY, {
   method: 'POST',
-  headers: { ...OWN, 'content-type': 'application/json', 'x-test-untrusted': '1' },
+  headers: { ...OWN, 'content-type': 'application/json', 'x-test-refused': '1' },
   body: { action: 'create', command: 'should not exist', prefix: 'evil', workspaceId: 'ws' },
 })
 const after = (await call(STATE, { headers: OWN })).body.entries.length
 check('rejected write changed nothing', after, before)
-fenceStatus = undefined
 
 // --- wire contract on writes ---
 r = await call(ENTRY, {
@@ -152,10 +151,9 @@ r = await call(ENTRY, {
 })
 check('admitted JSON write works', r.status, 200)
 
-// --- a route with no headers at all is still judged by the fence ---
-calls.length = 0
-await call(STATE, { headers: {} })
-check('missing headers still consult the fence', calls.length, 1)
+// --- a route with no headers at all is still admitted by the Host ---
+r = await call(STATE, { headers: {} })
+check('missing headers still reach the admitted handler', r.status, 200)
 
 fs.rmSync(dir, { recursive: true, force: true })
 

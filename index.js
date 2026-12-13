@@ -18,12 +18,12 @@ import { randomUUID } from 'node:crypto'
 import { parseCron, nextRuns, matches } from './lib/cron.js'
 
 export const name = 'session-handoff'
-// `connection` is the Host's trust fence: every route asks it to reject a
-// request before touching state or data. Requiring it here is what lets the
-// plugin stay silently inactive on a Host too old to have that fence, instead
-// of serving routes that nothing guards. `engines.dsh` in package.json names the
-// same floor for installation.
-export const inject = ['webServer', 'connection', 'sessionController', 'workspaceRegistry', 'tools']
+// `webServer` owns the HTTP carrier *and* its admission fence: a route
+// registered through it declares `auth: 'required'`, and WebServer then asks
+// Connection to admit the request — its Host/Origin check plus browser
+// authentication — before the handler runs at all. `engines.dsh` in
+// package.json names the same floor for installation.
+export const inject = ['webServer', 'sessionController', 'workspaceRegistry', 'tools']
 
 /** How often the clock is compared with the expression. */
 const TICK_MS = 20_000
@@ -557,15 +557,14 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * Refuse a request that the Host's trust fence rejects, and enforce the wire
-   * contract on writes.
+   * Enforce the wire contract on writes.
    *
-   * Trust is the Host's job, not this plugin's: `connection.requestRejection()`
-   * applies Connection's Host/Origin fence and browser authentication, which
-   * together defeat DNS rebinding, cross-site calls, and unauthenticated
-   * callers. Re-implementing that here would only reproduce a subset of it —
-   * the earlier hand-rolled Origin check did exactly that, and left the routes
-   * uncovered on hosts whose authentication it did not know about.
+   * Trust is the Host's job, not this plugin's: every route below registers with
+   * `auth: 'required'`, so WebServer runs Connection's Host/Origin fence and
+   * browser authentication before this handler is reached — that pair is what
+   * defeats DNS rebinding, cross-site calls, and unauthenticated callers, and
+   * the admitted owner Peer arrives as the handler's third argument. Re-doing
+   * that here would only reproduce a subset of it.
    *
    * The one addition is a wire-level requirement on writes: an
    * `application/json` body. A browser cannot send that cross-origin without a
@@ -577,11 +576,6 @@ export function apply(ctx, config = {}) {
    * @returns whether the request was refused.
    */
   const refused = (req, res, mutating) => {
-    const rejection = ctx.connection.requestRejection(req)
-    if (rejection !== undefined) {
-      sendJson(res, rejection, { ok: false, error: rejection === 401 ? '需要登录 DSH' : '请求被拒绝' })
-      return true
-    }
     if (mutating) {
       const headers = req.headers ?? {}
       const contentType = String(headers['content-type'] ?? '')
@@ -599,6 +593,9 @@ export function apply(ctx, config = {}) {
     disposers.push(ctx.webServer.register({
       kind: 'exact',
       path: '/dsh-handoff/api/state',
+      // `required` is WebServer's default; stating it keeps the fence explicit
+      // if that default ever changes.
+      auth: 'required',
       handler: (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           sendJson(res, 405, { ok: false, error: 'use GET' })
@@ -616,6 +613,7 @@ export function apply(ctx, config = {}) {
     disposers.push(ctx.webServer.register({
       kind: 'exact',
       path: '/dsh-handoff/api/cron',
+      auth: 'required',
       handler: (req, res) => {
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'use POST' })
@@ -631,6 +629,7 @@ export function apply(ctx, config = {}) {
     disposers.push(ctx.webServer.register({
       kind: 'exact',
       path: '/dsh-handoff/api/entry',
+      auth: 'required',
       handler: (req, res) => {
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'use POST' })

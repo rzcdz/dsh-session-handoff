@@ -31,6 +31,12 @@ apply(ctx, { storeDir: dir })
 async function hit(handler, body, method = 'POST') {
   const req = {
     method,
+    // Speak as the page does: the routes require `application/json` on writes.
+    // (Admission is WebServer's job and is not modelled here.)
+    headers: {
+      host: '127.0.0.1:58511',
+      ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    },
     on(event, l) {
       if (event === 'data' && body !== undefined) l(Buffer.from(JSON.stringify(body)))
       if (event === 'end') l()

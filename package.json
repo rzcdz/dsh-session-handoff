@@ -6,7 +6,7 @@
   "author": "rzcdz",
   "type": "module",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+    "dsh": "^0.3.0-rc.1"
   },
   "keywords": [
     "dsh",

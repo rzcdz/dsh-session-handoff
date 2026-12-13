@@ -37,9 +37,8 @@ function makeCtx() {
         return () => routes.delete(route.path)
       },
     },
-    // The routes ask the Host's trust fence first; this suite is about the
-    // handoff behaviour, so the fence admits everything here.
-    connection: { requestRejection: () => undefined },
+    // Routes register as `auth: 'required'` and WebServer admits them before
+    // the handler runs; this suite is about the handoff behaviour.
     tools: {
       register(definition) {
         tools.set(definition.name, definition)

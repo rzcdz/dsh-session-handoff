@@ -32,11 +32,11 @@
 
 ## 访问控制
 
-插件的三个 HTTP 路由（`/api/state`、`/api/cron`、`/api/entry`）**不自带鉴权**，而是把信任判断交给宿主：每个请求先调用 `connection.requestRejection()`，由 DSH 的 Host/Origin 校验和浏览器登录态决定放行与否。被拒时按宿主给出的状态返回 401（未登录）或 403（来源不被信任）。
+插件的三个 HTTP 路由（`/api/state`、`/api/cron`、`/api/entry`）**不自带鉴权**，而是把信任判断交给宿主：每个路由都以 `auth: 'required'` 注册，DSH 的 WebServer 在调用处理函数**之前**先做准入——Host/Origin 校验加浏览器登录态——不通过就按 401（未登录）、403（来源不被信任）或 503（登录检查未就绪）直接返回，请求根本到不了插件代码。
 
 在这之上再加一条线路层约束：写操作必须是 `application/json`。浏览器跨站发不出这个类型（会先触发预检，而路由不响应预检），所以跨站写请求在到达处理逻辑之前就被挡掉。
 
-因此安装本插件需要 **DSH >= 0.2.2-rc.1**（`connection` 服务提供的准入 API 从该版本可用），`package.json` 的 `engines.dsh` 声明了同一范围。
+因此安装本插件需要 **DSH >= 0.3.0-rc.1**（路由级 `auth` 准入从该版本可用；更早的 `connection.requestRejection()` 已在 0.2.2-rc.2 移除），`package.json` 的 `engines.dsh` 声明了同一范围。
 
 ## 存到哪里
 

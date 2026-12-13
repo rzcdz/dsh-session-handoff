@@ -41,9 +41,8 @@ function makeCtx() {
         return () => routes.delete(route.path)
       },
     },
-    // The routes ask the Host's trust fence first; this suite is about naming,
-    // so the fence admits everything here.
-    connection: { requestRejection: () => undefined },
+    // Routes register as `auth: 'required'`; WebServer admits them before the
+    // handler runs. This suite is about naming, so admission is not modelled.
     tools: { register: () => () => {} },
     workspaceRegistry: {
       list: () => [{ id: 'ws-a', title: 'a', path: 'D:\\project-a' }],
