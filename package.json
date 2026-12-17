@@ -1,7 +1,7 @@
 {
   "name": "@rzcdz/dsh-session-handoff",
-  "version": "1.4.0",
-  "description": "每日会话交接：按 cron 定时在指定工作区新建会话，用「前缀 + 定时任务下次执行的日期」命名并置顶，再发送交接指令；没有定时任务时取下一个工作日。",
+  "version": "1.5.0",
+  "description": "每日会话交接：按 cron 定时在指定工作区新建会话，用「前缀 + 定时任务下次执行的日期」命名并置顶，发送交接指令，再把上一条同名会话归档（会话里还有任务在跑时保留并标出原因）。",
   "license": "MIT",
   "author": "rzcdz",
   "type": "module",
@@ -25,7 +25,7 @@
     "url": "https://github.com/rzcdz/dsh-session-handoff/issues"
   },
   "scripts": {
-    "test": "node test-cron.mjs && node tests/host.test.mjs"
+    "test": "node test-cron.mjs && node tests/host.test.mjs && node tests/archive.test.mjs"
   },
   "exports": {
     ".": "./index.js",

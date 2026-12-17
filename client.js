@@ -296,6 +296,7 @@ window.__ModuleLoader__.load({
       const [command, setCommand] = React.useState(initial.command)
       const [prefix, setPrefix] = React.useState(initial.prefix)
       const [workspaceId, setWorkspaceId] = React.useState(initial.workspaceId)
+      const [archivePrevious, setArchivePrevious] = React.useState(initial.archivePrevious !== false)
       const [error, setError] = React.useState('')
 
       const submit = async () => {
@@ -305,7 +306,7 @@ window.__ModuleLoader__.load({
         }
         setError('')
         try {
-          await onSave({ command, prefix, workspaceId })
+          await onSave({ command, prefix, workspaceId, archivePrevious })
         } catch (e) {
           setError(String((e && e.message) || e))
         }
@@ -352,6 +353,28 @@ window.__ModuleLoader__.load({
             )),
           ),
           h('div', { className: 'hf-hint' }, '新会话建在所选工作区，和原会话保持同一个目录。'),
+        ),
+
+        h('div', { className: 'hf-field' },
+          h('div', { className: 'hf-fieldlabel' }, '归档上一代'),
+          h('label', { className: 'hf-active' },
+            h('button', {
+              type: 'button',
+              className: 'hf-switch',
+              role: 'switch',
+              'aria-checked': archivePrevious ? 'true' : 'false',
+              'aria-label': '归档上一代',
+              title: archivePrevious ? '交接后归档上一条同名前缀会话' : '不归档，保留旧会话',
+              disabled: busy,
+              onClick: () => setArchivePrevious((current) => !current),
+            }),
+            h('span', null, archivePrevious ? '交接后归档上一条' : '保留旧会话'),
+          ),
+          h('div', { className: 'hf-hint' },
+            '新会话建好并发出指令之后，归档名字为「',
+            h('code', { className: 'hf-mono' }, `${prefix || '任务'}MMDD`),
+            '」且早于今天的那一条；正在跑的会话不会被强行停止，会在卡片上标出原因。',
+          ),
         ),
 
         error ? h('div', { className: 'hf-err' }, error) : null,
@@ -507,7 +530,7 @@ window.__ModuleLoader__.load({
           h('button', {
             className: 'hf-btn primary',
             disabled: busy || editing !== null || state === null,
-            onClick: () => setEditing({ mode: 'create', command: '', prefix: '任务', workspaceId: '' }),
+            onClick: () => setEditing({ mode: 'create', command: '', prefix: '任务', workspaceId: '', archivePrevious: true }),
           }, '+ 新建'),
         ),
 
@@ -562,6 +585,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'hf-cmd' }, entry.command),
             h('div', { className: 'hf-meta' },
               h('span', null, entry.workspacePath || '跟随最近活跃会话'),
+              h('span', null, entry.archivePrevious === false ? '不归档旧会话' : '交接后归档上一条'),
               entry.lastRun === null
                 ? h('span', null, '尚未交接')
                 : h('span', null,
@@ -571,6 +595,18 @@ window.__ModuleLoader__.load({
                   entry.lastRun.ok ? null : ` · ${entry.lastRun.error}`,
                 ),
             ),
+            entry.lastRun !== null && Array.isArray(entry.lastRun.archived) && entry.lastRun.archived.length > 0
+              ? h('div', { className: 'hf-meta' },
+                h('span', null, '已归档：'),
+                entry.lastRun.archived.map((item) => h('span', { key: item.sessionId }, item.title || item.sessionId)),
+              )
+              : null,
+            entry.lastRun !== null && Array.isArray(entry.lastRun.skipped) && entry.lastRun.skipped.length > 0
+              ? h('div', { className: 'hf-err', style: { color: 'inherit' } },
+                `未归档：${entry.lastRun.skipped.map((item) => item.title || item.sessionId).join('、')}`,
+                '（会话里还有正在进行的任务，已保留）',
+              )
+              : null,
           )),
 
         error !== '' ? h('div', { className: 'hf-err' }, error) : null,

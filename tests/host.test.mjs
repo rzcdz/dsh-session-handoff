@@ -29,6 +29,12 @@ function makeCtx() {
   const renamed = []
   const prompted = []
   const pinned = []
+  const archived = []
+  // Sessions the archive step must consider. `list` hands them back in Host
+  // order (most recently active first), so the archive walk has to sort them.
+  const listed = [{ sessionId: 's-old', updatedAt: 5, cwd: 'D:\\project-b' }]
+  /** Session ids the archive step has already retired. */
+  const archiveSet = new Set()
   const ctx = {
     logger: { info() {}, warn() {} },
     webServer: {
@@ -54,9 +60,19 @@ function makeCtx() {
         if (pinned.refuse === true) throw new Error('pin refused')
         pinned.push(sessionId)
       },
+      get archivedSessionIds() {
+        return [...archiveSet]
+      },
+      archiveSession: async (sessionId) => {
+        if (archived.refuse?.has(sessionId) === true) {
+          throw new Error(`cannot archive session '${sessionId}': the session is active (turn)`)
+        }
+        archiveSet.add(sessionId)
+        archived.push(sessionId)
+      },
     },
     sessionController: {
-      list: async () => ({ items: [{ sessionId: 's-old', updatedAt: 5, cwd: 'D:\\project-b' }] }),
+      list: async () => ({ items: listed }),
       create: async (request) => {
         created.push(request)
         return { sessionId: `s-new-${created.length}` }
@@ -76,7 +92,7 @@ function makeCtx() {
       return dispose
     },
   }
-  return { ctx, routes, tools, created, renamed, prompted, pinned, effects }
+  return { ctx, routes, tools, created, renamed, prompted, pinned, archived, listed, archiveSet, effects }
 }
 
 /** Invoke a captured route with a synthetic request and response. */
@@ -106,7 +122,9 @@ async function hit(handler, body, method = 'POST') {
 }
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-test-'))
-const { ctx, routes, tools, created, renamed, prompted, pinned, effects } = makeCtx()
+const {
+  ctx, routes, tools, created, renamed, prompted, pinned, archived, listed, archiveSet, effects,
+} = makeCtx()
 apply(ctx, { storeDir: dir })
 
 // --- initial state ---

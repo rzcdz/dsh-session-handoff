@@ -44,6 +44,9 @@ function blankEntry() {
     workspaceId: '',
     workspacePath: '',
     enabled: true,
+    // Archiving the previous generation is part of the handoff: the sidebar is
+    // meant to show today's session, not every day's copy of the same thread.
+    archivePrevious: true,
     lastRun: null,
   }
 }
@@ -86,6 +89,7 @@ function normalize(raw) {
       workspaceId: typeof item.workspaceId === 'string' ? item.workspaceId : '',
       workspacePath: typeof item.workspacePath === 'string' ? item.workspacePath : '',
       enabled: item.enabled !== false,
+      archivePrevious: item.archivePrevious !== false,
       lastRun: item.lastRun !== null && typeof item.lastRun === 'object' && typeof item.lastRun.at === 'string'
         ? {
           at: item.lastRun.at,
@@ -93,6 +97,25 @@ function normalize(raw) {
           title: typeof item.lastRun.title === 'string' ? item.lastRun.title : '',
           ok: item.lastRun.ok === true,
           error: typeof item.lastRun.error === 'string' ? item.lastRun.error : null,
+          archived: Array.isArray(item.lastRun.archived)
+            ? item.lastRun.archived
+              .filter((entry) => entry !== null && typeof entry === 'object')
+              .map((entry) => ({
+                sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : '',
+                title: typeof entry.title === 'string' ? entry.title : '',
+              }))
+              .filter((entry) => entry.sessionId !== '')
+            : [],
+          skipped: Array.isArray(item.lastRun.skipped)
+            ? item.lastRun.skipped
+              .filter((entry) => entry !== null && typeof entry === 'object')
+              .map((entry) => ({
+                sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : '',
+                title: typeof entry.title === 'string' ? entry.title : '',
+                reason: typeof entry.reason === 'string' ? entry.reason : '',
+              }))
+              .filter((entry) => entry.sessionId !== '')
+            : [],
         }
         : null,
     })
@@ -202,6 +225,124 @@ export function apply(ctx, config = {}) {
     return `${prefix}${month}${day}`
   }
 
+  /**
+   * Build the matcher for one entry's earlier generations.
+   *
+   * A generation is the prefix plus a four-digit month and day, which is
+   * exactly what {@link titleFor} produces. Matching the shape rather than
+   * "anything starting with the prefix" keeps an unrelated session whose
+   * title happens to mention the same topic out of the archive set: only the
+   * handoff's own rows can be retired.
+   * @param base - the prefix the entry names its sessions with.
+   * @returns a regex anchored to the whole title.
+   */
+  const generationTitle = (base) => {
+    const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`^${escaped}(\\d{2})(\\d{2})$`)
+  }
+
+  /**
+   * Read a generation title's month and day as the date it names.
+   *
+   * Titles carry no year: under a `1218` handoff, `1217` is yesterday and `0110`
+   * is last January. A date later in the calendar than the new session's
+   * therefore belongs to the previous year.
+   * @param month - the title's two month digits.
+   * @param day - the title's two day digits.
+   * @param target - the day the new session is named after.
+   * @returns local midnight of that day, or null when the digits name none.
+   */
+  const dateOfGeneration = (month, day, target) => {
+    const monthIndex = Number(month) - 1
+    const dayOfMonth = Number(day)
+    if (!Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11) return null
+    if (!Number.isInteger(dayOfMonth) || dayOfMonth < 1 || dayOfMonth > 31) return null
+    const candidate = new Date(target.getFullYear(), monthIndex, dayOfMonth)
+    // A day the month does not have (`0230`) is not a generation title.
+    if (candidate.getMonth() !== monthIndex || candidate.getDate() !== dayOfMonth) return null
+    if (candidate.getTime() > target.getTime()) candidate.setFullYear(candidate.getFullYear() - 1)
+    return candidate
+  }
+
+  /**
+   * Archive the generation this handoff replaces.
+   *
+   * Runs after the new session exists, was pinned, and received its command:
+   * the replacement is on screen before the row it replaces disappears, and a
+   * failure here can only leave an extra row behind, never an empty family.
+   *
+   * Two limits keep this to the row the user named and nothing else:
+   *
+   * - Only a *strictly older* generation counts. A second run on the same day
+   *   names its session exactly like the first, and retiring a row the user may
+   *   be reading is a surprise, so an equally dated row stays.
+   * - Exactly one row is retired: the newest older generation, which is the one
+   *   the previous run created. Older rows — a pinned reference session, a run
+   *   from last week — are left untouched.
+   *
+   * A generation that still runs work is left alone too. Archiving it would mean
+   * stopping that work, and the ask was to retire the row, not to kill whatever
+   * still executes inside it, so the refusal is reported rather than overridden
+   * with `stopActivity`.
+   * @param base - the prefix the entry names its sessions with.
+   * @param keepSessionId - the session just created.
+   * @param target - the date the new session is named after.
+   * @returns the retired and skipped sessions.
+   */
+  const archivePreviousSessions = async (base, keepSessionId, target) => {
+    const empty = { archived: [], skipped: [] }
+    if (base.trim() === '') return empty
+    let items = []
+    try {
+      const listed = await ctx.sessionController.list({}, new AbortController().signal)
+      items = Array.isArray(listed?.items) ? listed.items : []
+    } catch (error) {
+      warn(`could not list sessions to archive: ${error?.message ?? error}`)
+      return empty
+    }
+    const pattern = generationTitle(base)
+    // An id already in the archive set is done; asking again is a no-op that
+    // would still be reported as success, which would blur the log.
+    let alreadyArchived = new Set()
+    try {
+      const archived = ctx.workspaceRegistry.archivedSessionIds
+      if (Array.isArray(archived)) alreadyArchived = new Set(archived)
+    } catch {
+      // A registry without the accessor still archives; it just re-reports.
+    }
+    const previous = []
+    for (const item of items) {
+      if (item === null || typeof item !== 'object') continue
+      if (item.sessionId === keepSessionId) continue
+      if (item.blank === true) continue
+      if (alreadyArchived.has(item.sessionId)) continue
+      const title = item.projections?.values?.title
+      if (typeof title !== 'string') continue
+      const trimmed = title.trim()
+      const matched = pattern.exec(trimmed)
+      if (matched === null) continue
+      const date = dateOfGeneration(matched[1], matched[2], target)
+      // `null` means the digits name no calendar day, and `>=` keeps an
+      // equally dated row that an earlier run of this same day created.
+      if (date === null || date.getTime() >= target.getTime()) continue
+      previous.push({ sessionId: item.sessionId, title: trimmed, date, updatedAt: item.updatedAt })
+    }
+    if (previous.length === 0) return empty
+    // Newest first: the row the previous run created is the one being replaced.
+    previous.sort((left, right) => right.date.getTime() - left.date.getTime()
+      || (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
+    const candidate = previous[0]
+    try {
+      await ctx.workspaceRegistry.archiveSession(candidate.sessionId)
+      log(`archived previous "${candidate.title}" (${candidate.sessionId})`)
+      return { archived: [{ sessionId: candidate.sessionId, title: candidate.title }], skipped: [] }
+    } catch (error) {
+      const message = error?.message ?? String(error)
+      warn(`could not archive "${candidate.title}" (${candidate.sessionId}): ${message}`)
+      return { archived: [], skipped: [{ sessionId: candidate.sessionId, title: candidate.title, reason: message }] }
+    }
+  }
+
   /** Every workspace the registry knows, in sidebar order. */
   const workspaces = () => ctx.workspaceRegistry.list().map((workspace) => ({
     id: workspace.id,
@@ -260,7 +401,8 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       warn(`could not pin ${created.sessionId}: ${error?.message ?? error}`)
     }
-    const title = titleFor(entry.prefix === '' ? entry.title : entry.prefix, now)
+    const base = entry.prefix === '' ? entry.title : entry.prefix
+    const title = titleFor(base, now)
     let accepted = title
     try {
       const renamed = await ctx.sessionController.rename({ sessionId: created.sessionId, title })
@@ -277,7 +419,17 @@ export function apply(ctx, config = {}) {
       },
       new AbortController().signal,
     )
-    return { sessionId: created.sessionId, title: accepted }
+    // Retiring the previous generation comes last, once the replacement exists
+    // and is running the command. An entry may opt out; the default is on.
+    // The comparison is by calendar day, so the naming instant is normalised to
+    // local midnight: a same-day row must not read as older just because the
+    // handoff ran in the afternoon.
+    const namedDay = namingDate(now)
+    namedDay.setHours(0, 0, 0, 0)
+    const previous = entry.archivePrevious === false
+      ? { archived: [], skipped: [] }
+      : await archivePreviousSessions(base, created.sessionId, namedDay)
+    return { sessionId: created.sessionId, title: accepted, ...previous }
   }
 
   /**
@@ -290,12 +442,28 @@ export function apply(ctx, config = {}) {
     lastTrigger.set(entry.id, Date.now())
     try {
       const done = await performHandoff(entry, now)
-      entry.lastRun = { at: now.toISOString(), sessionId: done.sessionId, title: done.title, ok: true, error: null }
+      entry.lastRun = {
+        at: now.toISOString(),
+        sessionId: done.sessionId,
+        title: done.title,
+        ok: true,
+        error: null,
+        archived: done.archived,
+        skipped: done.skipped,
+      }
       log(`handed off "${done.title}" (${done.sessionId})`)
       return true
     } catch (error) {
       const message = error?.message ?? String(error)
-      entry.lastRun = { at: now.toISOString(), sessionId: null, title: '', ok: false, error: message }
+      entry.lastRun = {
+        at: now.toISOString(),
+        sessionId: null,
+        title: '',
+        ok: false,
+        error: message,
+        archived: [],
+        skipped: [],
+      }
       warn(`handoff of "${entry.title}" failed: ${message}`)
       return false
     } finally {
@@ -386,6 +554,7 @@ export function apply(ctx, config = {}) {
         workspaceId: entry.workspaceId,
         workspacePath: entry.workspacePath,
         enabled: entry.enabled,
+        archivePrevious: entry.archivePrevious !== false,
         lastRun: entry.lastRun,
         previewTitle: titleFor(entry.prefix === '' ? entry.title : entry.prefix, new Date()),
       })),
@@ -471,6 +640,7 @@ export function apply(ctx, config = {}) {
       entry.command = typeof body.command === 'string' ? body.command : ''
       entry.prefix = typeof body.prefix === 'string' ? body.prefix : ''
       entry.workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
+      entry.archivePrevious = body.archivePrevious !== false
       const workspace = workspaces().find((item) => item.id === entry.workspaceId)
       entry.workspacePath = workspace === undefined ? '' : workspace.path
       entry.title = titleFor(entry.prefix, new Date())
@@ -504,6 +674,7 @@ export function apply(ctx, config = {}) {
         entry.prefix = body.prefix
         entry.title = titleFor(body.prefix, new Date())
       }
+      if (typeof body.archivePrevious === 'boolean') entry.archivePrevious = body.archivePrevious
       if (typeof body.workspaceId === 'string') {
         entry.workspaceId = body.workspaceId
         const workspace = workspaces().find((item) => item.id === body.workspaceId)
@@ -661,7 +832,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register({
     name: 'handoff',
     deferLoading: true,
-    description: 'Manage the daily session handoff list: list entries and the shared cron schedule, create or update an entry (command text, title prefix, target workspace), enable or disable it, delete it, or run one now. A handoff creates a new session in the chosen workspace, names it "<prefix><MMDD of the next scheduled run, else the next weekday>", and sends the command as its first message.',
+    description: 'Manage the daily session handoff list: list entries and the shared cron schedule, create or update an entry (command text, title prefix, target workspace), enable or disable it, delete it, or run one now. A handoff creates a new session in the chosen workspace, names it "<prefix><MMDD of the next scheduled run, else the next weekday>", sends the command as its first message, then archives the sessions that earlier handoffs of the same entry created (titles matching the same "<prefix><MMDD>" shape) once they run no work. Archive refusals are reported in the entry\'s lastRun.skipped, not forced.',
     parameters: {
       action: {
         type: 'string',
@@ -674,6 +845,7 @@ export function apply(ctx, config = {}) {
       prefix: { type: 'string', description: 'Title prefix; the date of the next scheduled run is appended automatically (the next weekday when no schedule is set).' },
       workspaceId: { type: 'string', description: 'Target workspace id from the workspaces list. Omit to use the most recently active session workspace.' },
       enabled: { type: 'boolean', description: 'For toggle: whether the entry takes part in scheduled runs.' },
+      archivePrevious: { type: 'boolean', description: 'Whether a run archives the sessions earlier runs of this entry created. Defaults to true.' },
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: {} },
@@ -690,6 +862,7 @@ export function apply(ctx, config = {}) {
           entry.command = args.command
           entry.prefix = typeof args.prefix === 'string' ? args.prefix : ''
           entry.title = titleFor(entry.prefix, new Date())
+          entry.archivePrevious = args.archivePrevious !== false
           let workspaceId = typeof args.workspaceId === 'string' ? args.workspaceId : ''
           let workspacePath = ''
           if (workspaceId === '') {
@@ -714,6 +887,7 @@ export function apply(ctx, config = {}) {
             entry.prefix = args.prefix
             entry.title = titleFor(args.prefix, new Date())
           }
+          if (typeof args.archivePrevious === 'boolean') entry.archivePrevious = args.archivePrevious
           if (typeof args.workspaceId === 'string') {
             entry.workspaceId = args.workspaceId
             const chosen = workspaces().find((item) => item.id === args.workspaceId)
