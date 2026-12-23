@@ -834,18 +834,21 @@ export function apply(ctx, config = {}) {
     deferLoading: true,
     description: 'Manage the daily session handoff list: list entries and the shared cron schedule, create or update an entry (command text, title prefix, target workspace), enable or disable it, delete it, or run one now. A handoff creates a new session in the chosen workspace, names it "<prefix><MMDD of the next scheduled run, else the next weekday>", sends the command as its first message, then archives the sessions that earlier handoffs of the same entry created (titles matching the same "<prefix><MMDD>" shape) once they run no work. Archive refusals are reported in the entry\'s lastRun.skipped, not forced.',
     parameters: {
-      action: {
-        type: 'string',
-        required: true,
-        enum: ['list', 'create', 'update', 'delete', 'toggle', 'run'],
-        description: 'Operation to perform.',
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'create', 'update', 'delete', 'toggle', 'run'],
+          description: 'Operation to perform.',
+        },
+        id: { type: 'string', description: 'Entry id. Required for update, delete, toggle, and run.' },
+        command: { type: 'string', description: 'First message the new session receives, such as "@docs/HANDOFF.md run the handoff section".' },
+        prefix: { type: 'string', description: 'Title prefix; the date of the next scheduled run is appended automatically (the next weekday when no schedule is set).' },
+        workspaceId: { type: 'string', description: 'Target workspace id from the workspaces list. Omit to use the most recently active session workspace.' },
+        enabled: { type: 'boolean', description: 'For toggle: whether the entry takes part in scheduled runs.' },
+        archivePrevious: { type: 'boolean', description: 'Whether a run archives the sessions earlier runs of this entry created. Defaults to true.' },
       },
-      id: { type: 'string', description: 'Entry id. Required for update, delete, toggle, and run.' },
-      command: { type: 'string', description: 'First message the new session receives, such as "@docs/HANDOFF.md run the handoff section".' },
-      prefix: { type: 'string', description: 'Title prefix; the date of the next scheduled run is appended automatically (the next weekday when no schedule is set).' },
-      workspaceId: { type: 'string', description: 'Target workspace id from the workspaces list. Omit to use the most recently active session workspace.' },
-      enabled: { type: 'boolean', description: 'For toggle: whether the entry takes part in scheduled runs.' },
-      archivePrevious: { type: 'boolean', description: 'Whether a run archives the sessions earlier runs of this entry created. Defaults to true.' },
+      required: ['action'],
     },
     output: {
       schema: { type: 'object', additionalProperties: true, properties: {} },
